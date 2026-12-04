@@ -1,0 +1,23 @@
+services:
+  nextstorage-api:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8099:8099"
+    env_file:
+      - ${NEXTSTORAGE_ENV_FILE:?Provide private NextConfig runtime env file}
+    volumes:
+      - storage_metadata:/data
+      - ${NEXTSTORAGE_CONFIG_PATH:?Provide reviewed NextConfig source/tenant mapping}:/config/storage.json:ro
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD","node","-e","fetch('http://127.0.0.1:8099/api/nextstorage/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+volumes:
+  storage_metadata:
