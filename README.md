@@ -43,4 +43,4 @@ The personal NextLife repository contains an [existing NextStorage app workspace
 - Protected upload intents, SHA-256 and bounded PDF/PNG/JPEG screening, ClamAV-dependent quarantine, scoped immutable references and checked download.
 - Tenant-bound confidential NextVote source identity via NextID JWT and NextRole permission; the source must check current resource entitlement on every call. No browser access or direct S3 URLs.
 - Persistent SQLite metadata, truthful per-file status and private aggregate metrics; operations belong to NextMonitor. Docker packaging with private NextConfig settings.
-- Run `npm test`. Seven local synthetic tests passed; CI includes real SeaweedFS. [Implementation and API](docs/IMPLEMENTATION.md). Live NextVote/NextDesign, retention, multipart, coordinated backup/restore, independent security review and deployment remain pending.
+- Run `npm test`. Nine local synthetic tests passed; CI includes real SeaweedFS. [Implementation and API](docs/IMPLEMENTATION.md). Live NextVote/NextDesign, retention, multipart, coordinated backup/restore, independent security review and deployment remain pending.

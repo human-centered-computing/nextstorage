@@ -56,8 +56,14 @@ export function server(store,authenticate){
         check(inFlight<4,429,'busy');inFlight++;
         try{
           const {bytes,type}=await store.download(user,id,await json(req));
+          if(res.destroyed)return;
           res.writeHead(200,{...common,'Content-Type':type,'Content-Disposition':'attachment','Content-Length':bytes.length,'Content-Security-Policy':"default-src 'none'; sandbox"});
-          return res.end(bytes);
+          // Keep the transfer slot held until the queued bytes finish or the peer closes.
+          await new Promise(resolve=>{
+            const finish=()=>{res.removeListener('finish',finish);res.removeListener('close',finish);resolve();};
+            res.once('finish',finish);res.once('close',finish);res.end(bytes);
+          });
+          return;
         }finally{inFlight--;}
       }
       throw new Fault(404,'endpoint_not_found');

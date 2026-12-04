@@ -5,7 +5,19 @@ import { Fault } from './fault.mjs';
 // A browser token with the same azp is not sufficient (sub is pinned too).
 export function authenticator({issuer,audience,jwksUrl,sources,fetcher=fetch}) {
   if(!issuer || !audience || !jwksUrl || !Array.isArray(sources) || !sources.length) throw Error('Missing identity configuration');
-  let keys=[], expires=0;
+  let keys=[], expires=0,nextRefreshAt=0,refreshing;
+  async function refresh(){
+    if(refreshing) return refreshing;
+    if(Date.now()<nextRefreshAt)return;
+    nextRefreshAt=Date.now()+10000;
+    refreshing=(async()=>{
+      const r=await fetcher(jwksUrl,{signal:AbortSignal.timeout(5000),redirect:'error'});
+      if(!r.ok) throw Error();
+      const data=await r.json(); if(!Array.isArray(data.keys)) throw Error();
+      keys=data.keys; expires=Date.now()+60000;
+    })();
+    try{await refreshing;}finally{refreshing=undefined;}
+  }
   return async req=>{
     const token=/^Bearer ([A-Za-z0-9_.-]+)$/.exec(req.headers.authorization??'')?.[1];
     if(!token || token.length>16000) throw new Fault(401,'authentication_required');
@@ -15,12 +27,8 @@ export function authenticator({issuer,audience,jwksUrl,sources,fetcher=fetch}) {
       const h=JSON.parse(Buffer.from(parts[0],'base64url'));
       claims=JSON.parse(Buffer.from(parts[1],'base64url'));
       if(h.alg!=='RS256'||typeof h.kid!=='string') throw Error();
-      if(Date.now()>expires || !keys.some(k=>k.kid===h.kid)){
-        const r=await fetcher(jwksUrl,{signal:AbortSignal.timeout(5000),redirect:'error'});
-        if(!r.ok) throw Error();
-        const data=await r.json(); if(!Array.isArray(data.keys)) throw Error();
-        keys=data.keys; expires=Date.now()+60000;
-      }
+      if(Date.now()>expires || !keys.some(k=>k.kid===h.kid))await refresh();
+      if(Date.now()>expires)throw Error();
       const key=keys.find(k=>k.kid===h.kid && k.kty==='RSA' && (!k.use||k.use==='sig') && (!k.alg||k.alg==='RS256'));
       if(!key || !verify('RSA-SHA256',Buffer.from(parts[0]+'.'+parts[1]),createPublicKey({key,format:'jwk'}),Buffer.from(parts[2],'base64url'))) throw Error();
       const now=Date.now()/1000;

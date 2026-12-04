@@ -98,3 +98,31 @@ test('HTTP intent, upload, download and anonymous denial',async t=>{
   assert.equal(get.status,200);assert.equal(get.headers.get('content-disposition'),'attachment');assert.deepEqual(Buffer.from(await get.arrayBuffer()),bytes);
   assert.notEqual((await fetch(route+'/download',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(scope)})).status,200);
 });
+test('unknown JWT kids cannot amplify NextID fetches and concurrent refresh is shared',async()=>{
+  let fetches=0;
+  const auth=authenticator({issuer:'https://issuer.test',audience:'nextstorage',jwksUrl:'https://issuer.test/jwks',sources:[{tenant:user.tenant,module:user.module,clientId:user.clientId,subject:'service-sub'}],fetcher:async()=>{fetches++;await new Promise(r=>setTimeout(r,15));return new Response(JSON.stringify({keys:[]}));}});
+  const token=i=>Buffer.from(JSON.stringify({alg:'RS256',kid:'bogus-'+i})).toString('base64url')+'.e30.invalid';
+  const request=i=>auth({headers:{authorization:'Bearer '+token(i)}});
+  await Promise.all(Array.from({length:12},(_,i)=>assert.rejects(request(i),{status:401})));
+  for(let i=0;i<10;i++)await assert.rejects(request(i+12),{status:401});
+  assert.equal(fetches,1);
+});
+test('slow download clients retain all four transfer slots until connections close',async t=>{
+  const {createConnection}=await import('node:net');
+  let started=0;
+  const app=server({download:async()=>{started++;return {bytes:Buffer.alloc(10*1024*1024),type:'application/pdf'};}},async()=>user);
+  await new Promise(r=>app.listen(0,'127.0.0.1',r));
+  const port=app.address().port, path='/api/nextstorage/objects/00000000-0000-0000-0000-000000000000/download';
+  const clients=[];
+  t.after(async()=>{for(const c of clients)c.destroy();await new Promise(r=>app.close(r));});
+  for(let i=0;i<4;i++){
+    const c=createConnection({host:'127.0.0.1',port});clients.push(c);c.on('error',()=>{});
+    await new Promise(r=>c.once('connect',r));c.write('POST '+path+' HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}');
+    c.pause();
+  }
+  for(let i=0;i<100&&started<4;i++)await new Promise(r=>setTimeout(r,10));
+  assert.equal(started,4);
+  const refused=await fetch('http://127.0.0.1:'+port+path,{method:'POST',headers:{'content-type':'application/json'},body:'{}'});
+  assert.equal(refused.status,429);
+  for(const c of clients)c.destroy();
+});

@@ -43,4 +43,4 @@ Kişisel NextLife deposunda [mevcut NextStorage uygulama klasörü](https://gith
 - Korumalı yükleme isteği, SHA-256 ve sınırlandırılmış PDF/PNG/JPEG tür kontrolü, ClamAV'a bağlı karantina, kapsamlı değişmez referans ve kontrollü indirme.
 - NextID JWT ve NextRole izniyle kuruma bağlı gizli NextVote servis kimliği; kaynak her istekte güncel kaynak yetkisini kontrol etmelidir. Tarayıcı erişimi veya doğrudan S3 adresi yoktur.
 - Kalıcı SQLite üstverisi, gerçek dosya durumu ve özel toplu ölçümler; işletim NextMonitor'a aittir. Özel NextConfig ayarlarıyla Docker paketi.
-- `npm test` çalıştırın. Yedi yerel sentetik test geçti; CI gerçek SeaweedFS testini içerir. [Uygulama ve API](docs/IMPLEMENTATION.md). Canlı NextVote/NextDesign, saklama, parçalı yükleme, koordineli yedek/kurtarma, bağımsız güvenlik incelemesi ve dağıtım bekliyor.
+- `npm test` çalıştırın. Dokuz yerel sentetik test geçti; CI gerçek SeaweedFS testini içerir. [Uygulama ve API](docs/IMPLEMENTATION.md). Canlı NextVote/NextDesign, saklama, parçalı yükleme, koordineli yedek/kurtarma, bağımsız güvenlik incelemesi ve dağıtım bekliyor.
