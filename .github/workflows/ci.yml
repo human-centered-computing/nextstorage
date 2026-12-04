@@ -1,0 +1,32 @@
+name: NextStorage synthetic acceptance
+on:
+  push:
+    branches: ['implementation/**', main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build product and run unit and HTTP tests
+        run: |
+          docker build -t nextstorage-ci .
+          docker run --rm --network none -v "$PWD/test:/app/test:ro" nextstorage-ci node --test test/storage.test.mjs
+      - uses: sigstore/cosign-installer@ba7bc0a3fef59531c69a25acd34668d6d3fe6f22
+      - name: Verify pinned Core release and source
+        run: |
+          set -euo pipefail
+          image=docker.io/chrislusf/seaweedfs@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d
+          cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity https://github.com/seaweedfs/seaweedfs/.github/workflows/container_release_unified.yml@refs/tags/4.56 "$image" >/dev/null
+          docker pull "$image"
+          test "$(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = 604d3910123912cf3e0e4208b0bd38f117373fa7
+          echo "NEXTSTORAGE_CORE_IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Isolated real SeaweedFS integration
+        run: bash test/pilot.sh

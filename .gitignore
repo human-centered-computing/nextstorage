@@ -1,0 +1,6 @@
+.env
+.env.*
+.runtime/
+*.sqlite*
+storage.json
+node_modules/

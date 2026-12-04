@@ -35,4 +35,12 @@ Anwendungsspezifische Konfiguration, Schnittstellen und Integrationen gehören h
 
 Das persönliche NextLife-Repository enthält einen [bestehenden NextStorage-Anwendungsarbeitsbereich](https://github.com/muratdelen/NextLife/tree/main/apps/NextStorage). Er dient als Referenz für spätere Bewertung und Migration; **sein Quellcode und seine Konfiguration wurden noch nicht hierher kopiert**. Prüfen Sie Abhängigkeiten, Lizenzen, Datenschutz und Geheimnisse vor jeder Migration.
 
-**Status:** Nur Dokumentationsgerüst; dieses Repository enthält noch keine migrierte Anwendungsimplementierung.
+**Status:** Eigenständige Pilotimplementierung 0.1; Produktion und Live-Integrationen sind nicht freigegeben.
+
+## Implementierter Pilot
+
+- [NextStorage-Core / SeaweedFS 4.56](https://github.com/human-centered-computing/nextopensource/tree/main/Core/NextStorage-Core) ist die einzige Speicher-Engine; keine Altdatenmigration.
+- Geschützte Upload-Absichten, SHA-256 und begrenzte PDF/PNG/JPEG-Typprüfung, ClamAV-abhängige Quarantäne, bereichsgebundene unveränderliche Referenzen und verifizierter Download.
+- Mandantengebundene vertrauliche NextVote-Dienstidentität über NextID-JWT und NextRole-Berechtigung; die Quelle muss bei jedem Aufruf die aktuelle Ressourcenberechtigung prüfen. Kein Browserzugriff und keine direkten S3-URLs.
+- Persistente SQLite-Metadaten, tatsächlicher Dateistatus und private aggregierte Kennzahlen; Betrieb gehört zu NextMonitor. Docker-Paket mit privaten NextConfig-Einstellungen.
+- `npm test` ausführen. Neun lokale synthetische Tests bestanden; CI enthält einen echten SeaweedFS-Test. [Implementierung und API](docs/IMPLEMENTATION.md). Live-NextVote/NextDesign, Aufbewahrung, Multipart, koordinierte Sicherung/Wiederherstellung, unabhängige Sicherheitsprüfung und Bereitstellung stehen aus.
