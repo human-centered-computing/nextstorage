@@ -5,7 +5,7 @@ import { Fault,requireThat as check } from './fault.mjs';
 export const MAX=10*1024*1024;
 const text=(value,max=160)=>typeof value==='string'&&value.length>0&&value.length<=max&&/^[A-Za-z0-9_.:@-]+$/.test(value);
 const types=['application/pdf','image/png','image/jpeg'];
-const purposes=['reference_material','response_attachment'];
+const purposes=['reference_material','response_attachment','personal_file'];
 function scope(input){
   check(input&&text(input.resource)&&text(input.revision)&&purposes.includes(input.purpose)&&text(input.actor),400,'invalid_scope');
   return [input.resource,input.revision,input.purpose];
@@ -16,7 +16,7 @@ function detect(bytes){
   if(bytes.length>=4&&bytes.subarray(0,3).equals(Buffer.from([255,216,255]))&&bytes.subarray(-2).equals(Buffer.from([255,217])))return 'image/jpeg';
   return null;
 }
-const publicRef=r=>({objectId:r.id,version:r.version,state:r.state,resource:r.resource,revision:r.revision,purpose:r.purpose,mediaType:r.media_type,size:r.size,sha256:r.checksum,expiresAt:r.expires});
+const publicRef=r=>({objectId:r.id,version:r.version,state:r.state,resource:r.resource,revision:r.revision,purpose:r.purpose,mediaType:r.media_type,size:r.size,sha256:r.checksum,expiresAt:r.expires,...(r.module==='nextstorage'?{name:r.label,createdAt:r.created}:{})});
 export class Store {
   constructor(file,providers,scan,clock=()=>Date.now()){
     this.db=new DatabaseSync(file);this.providers=providers;this.scan=scan;this.clock=clock;
@@ -28,20 +28,23 @@ export class Store {
       UNIQUE(tenant,module,client,request_key));
       CREATE INDEX IF NOT EXISTS scope_idx ON objects(tenant,module,client,resource,revision,purpose);
       UPDATE objects SET state='failed' WHERE state='uploading';`);
+    if(!this.db.prepare('PRAGMA table_info(objects)').all().some(c=>c.name==='label'))this.db.exec("ALTER TABLE objects ADD COLUMN label TEXT NOT NULL DEFAULT ''");
   }
   provider(user){const p=this.providers.get(user.tenant);check(p,503,'storage_unavailable');return p;}
   create(user,input){
     const [resource,revision,purpose]=scope(input);
-    check(user.module==='nextvote',403,'module_not_enabled');
+    check((user.module==='nextvote'&&purpose!=='personal_file')||(user.module==='nextstorage'&&purpose==='personal_file'&&input.actor===user.actor),403,'module_not_enabled');
+    const label=user.module==='nextstorage'?input.name:'';
+    check(typeof label==='string'&&label.length<=160&&!/[\x00-\x1f\x7f/\\]/.test(label)&&(!user.actor||label.trim().length>0),400,'invalid_name');
     check(text(input.requestKey)&&types.includes(input.mediaType)&&Number.isSafeInteger(input.size)&&input.size>0&&input.size<=MAX&&/^[a-f0-9]{64}$/.test(input.sha256??''),400,'invalid_upload_intent');
     const old=this.db.prepare('SELECT * FROM objects WHERE tenant=? AND module=? AND client=? AND request_key=?').get(user.tenant,user.module,user.clientId,input.requestKey);
     if(old){
-      check(old.resource===resource&&old.revision===revision&&old.purpose===purpose&&old.actor===input.actor&&old.media_type===input.mediaType&&old.size===input.size&&old.checksum===input.sha256,409,'idempotency_conflict');
+      check(old.resource===resource&&old.revision===revision&&old.purpose===purpose&&old.actor===input.actor&&old.media_type===input.mediaType&&old.size===input.size&&old.checksum===input.sha256&&old.label===label,409,'idempotency_conflict');
       return publicRef(old);
     }
     this.provider(user);
     const id=randomUUID(),version=randomUUID(),now=this.clock();
-    this.db.prepare('INSERT INTO objects VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,version,user.tenant,user.module,user.clientId,resource,revision,purpose,input.actor,input.requestKey,input.mediaType,input.size,input.sha256,now+10*60*1000,'pending',id+'/'+version,now);
+    this.db.prepare('INSERT INTO objects VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,version,user.tenant,user.module,user.clientId,resource,revision,purpose,input.actor,input.requestKey,input.mediaType,input.size,input.sha256,now+10*60*1000,'pending',id+'/'+version,now,label);
     return publicRef(this.get(user,id));
   }
   get(user,id){
@@ -90,6 +93,16 @@ export class Store {
       check(bytes.length===row.size&&sha256(bytes)===row.checksum,503,'storage_integrity_failure');
       return {bytes,type:row.media_type};
     }catch(e){if(e instanceof Fault)throw e;throw new Fault(503,'storage_unavailable');}
+  }
+  personalList(user){
+    check(user.module==='nextstorage'&&user.roles.includes('nextstorage.view'),403,'permission_denied');
+    const rows=this.db.prepare('SELECT * FROM objects WHERE tenant=? AND module=? AND client=? AND actor=? ORDER BY created DESC,id LIMIT 101').all(user.tenant,user.module,user.clientId,user.actor);
+    return {items:rows.slice(0,100).map(publicRef),truncated:rows.length>100};
+  }
+  monitor(user){
+    check(user.module==='nextstorage'&&user.roles.includes('nextmonitor.view'),403,'permission_denied');
+    const counts=this.db.prepare('SELECT state,count(*) AS count FROM objects WHERE tenant=? GROUP BY state').all(user.tenant);
+    return {checkedAt:new Date(this.clock()).toISOString(),counts:Object.fromEntries(counts.map(r=>[r.state,r.count])),capacity:'unknown',backup:'unknown',restore:'unknown',availability:'unknown',api:'reachable'};
   }
   metrics(user){
     const counts=this.db.prepare('SELECT state,count(*) AS count FROM objects WHERE tenant=? AND module=? AND client=? GROUP BY state').all(user.tenant,user.module,user.clientId);
