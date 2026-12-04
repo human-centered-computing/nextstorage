@@ -126,3 +126,34 @@ test('slow download clients retain all four transfer slots until connections clo
   assert.equal(refused.status,429);
   for(const c of clients)c.destroy();
 });
+test('personal workspace scopes files to signed actor and tenant; monitor is aggregate only',async t=>{
+  const s=setup(t);
+  const p={tenant:'tenant-a',module:'nextstorage',clientId:'personal:alice',actor:'alice',roles:['nextstorage.view','nextstorage.create']};
+  const e={...p,clientId:'personal:bob',actor:'bob'};
+  const scope={resource:'personal',revision:'1',purpose:'personal_file',actor:'alice'};
+  const ref=s.store.create(p,{...input,...scope,name:'example.pdf'});
+  await s.store.upload(p,ref.objectId,{...scope,version:ref.version},bytes,input.mediaType);
+  assert.equal(s.store.personalList(p).items[0].name,'example.pdf');
+  assert.deepEqual(s.store.personalList(e).items,[]);
+  assert.throws(()=>s.store.status(e,ref.objectId,{...scope,actor:'bob',version:ref.version}),{status:404});
+  assert.throws(()=>s.store.monitor(p),{status:403});
+  const summary=s.store.monitor({...p,roles:['nextmonitor.view']});
+  assert.deepEqual(summary.counts,{ready:1});assert.equal(summary.capacity,'unknown');assert(!JSON.stringify(summary).includes('alice'));
+  assert.throws(()=>s.store.create(user,{...input,...scope}),{status:403});
+});
+test('personal HTTP derives scope server-side and enforces read/create roles',async t=>{
+  const s=setup(t),p={tenant:'tenant-a',module:'nextstorage',clientId:'personal:alice',actor:'alice',roles:['nextstorage.view','nextstorage.create']};
+  const app=server(s.store,async req=>req.headers.authorization==='Bearer ro'?{...p,roles:['nextstorage.view']}:p);
+  await new Promise(r=>app.listen(0,'127.0.0.1',r));t.after(()=>new Promise(r=>app.close(r)));
+  const base='http://127.0.0.1:'+app.address().port+'/api/nextstorage/personal';
+  const headers={authorization:'Bearer user','content-type':'application/json'};
+  const data={...input,name:'personal.pdf',actor:'evil',resource:'fake',purpose:'response_attachment'};
+  assert.equal((await fetch(base+'/intents',{method:'POST',headers:{...headers,authorization:'Bearer ro'},body:JSON.stringify(data)})).status,403);
+  const intent=await fetch(base+'/intents',{method:'POST',headers,body:JSON.stringify(data)});
+  assert.equal(intent.status,201);const ref=await intent.json();assert.equal(ref.resource,'personal');
+  const upload=await fetch(base+'/objects/'+ref.objectId+'/content',{method:'PUT',headers:{...headers,'content-type':input.mediaType,'x-nextstorage-version':ref.version},body:bytes});
+  assert.equal(upload.status,200);
+  const list=await (await fetch(base+'/files',{headers})).json();assert.equal(list.items.length,1);
+  const download=await fetch(base+'/objects/'+ref.objectId+'/download',{method:'POST',headers,body:JSON.stringify({version:ref.version,actor:'evil'})});
+  assert.equal(download.status,200);assert.deepEqual(Buffer.from(await download.arrayBuffer()),bytes);
+});

@@ -3,7 +3,7 @@ import { Fault } from './fault.mjs';
 
 // Only explicitly configured confidential source service accounts are accepted.
 // A browser token with the same azp is not sufficient (sub is pinned too).
-export function authenticator({issuer,audience,jwksUrl,sources,fetcher=fetch}) {
+export function authenticator({issuer,audience,jwksUrl,sources,browserClients=[],tenants=[],fetcher=fetch}) {
   if(!issuer || !audience || !jwksUrl || !Array.isArray(sources) || !sources.length) throw Error('Missing identity configuration');
   let keys=[], expires=0,nextRefreshAt=0,refreshing;
   async function refresh(){
@@ -38,7 +38,13 @@ export function authenticator({issuer,audience,jwksUrl,sources,fetcher=fetch}) {
         typeof claims.sub!=='string'||!claims.sub||typeof claims.tenant_id!=='string'||!claims.tenant_id) throw Error();
     }catch{throw new Fault(401,'invalid_token');}
     const source=sources.find(s=>s.clientId===claims.azp&&s.subject===claims.sub&&s.tenant===claims.tenant_id);
-    if(!source||!Array.isArray(claims.realm_access?.roles)||!claims.realm_access.roles.includes('nextstorage.produce')) throw new Fault(403,'source_denied');
-    return {tenant:source.tenant,module:source.module,clientId:source.clientId};
+    const roles=claims.realm_access?.roles;
+    if(!Array.isArray(roles))throw new Fault(403,'source_denied');
+    if(source&&roles.includes('nextstorage.produce'))return {tenant:source.tenant,module:source.module,clientId:source.clientId};
+    if(browserClients.includes(claims.azp)&&tenants.includes(claims.tenant_id)&&/^[A-Za-z0-9_.:@-]{1,160}$/.test(claims.sub)&&
+       !roles.includes('nextstorage.produce')&&(roles.includes('nextstorage.view')||roles.includes('nextmonitor.view'))){
+      return {tenant:claims.tenant_id,module:'nextstorage',clientId:'personal:'+claims.sub,actor:claims.sub,roles};
+    }
+    throw new Fault(403,'source_denied');
   };
 }
