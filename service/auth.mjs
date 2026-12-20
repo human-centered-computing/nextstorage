@@ -4,7 +4,9 @@ import { Fault } from './fault.mjs';
 // Only explicitly configured confidential source service accounts are accepted.
 // A browser token with the same azp is not sufficient (sub is pinned too).
 export function authenticator({issuer,audience,jwksUrl,sources,browserClients=[],tenants=[],fetcher=fetch}) {
-  if(!issuer || !audience || !jwksUrl || !Array.isArray(sources) || !sources.length) throw Error('Missing identity configuration');
+  if(!issuer || !audience || !jwksUrl || !Array.isArray(sources) ||
+    !Array.isArray(browserClients) || !Array.isArray(tenants) ||
+    (!sources.length && !(browserClients.length && tenants.length))) throw Error('Missing identity configuration');
   let keys=[], expires=0,nextRefreshAt=0,refreshing;
   async function refresh(){
     if(refreshing) return refreshing;
@@ -32,10 +34,16 @@ export function authenticator({issuer,audience,jwksUrl,sources,browserClients=[]
       const key=keys.find(k=>k.kid===h.kid && k.kty==='RSA' && (!k.use||k.use==='sig') && (!k.alg||k.alg==='RS256'));
       if(!key || !verify('RSA-SHA256',Buffer.from(parts[0]+'.'+parts[1]),createPublicKey({key,format:'jwk'}),Buffer.from(parts[2],'base64url'))) throw Error();
       const now=Date.now()/1000;
-      if(claims.iss!==issuer || !(Array.isArray(claims.aud)?claims.aud:[claims.aud]).includes(audience) ||
-        !Number.isFinite(claims.exp)||claims.exp<=now ||
-        (claims.nbf!==undefined&&(!Number.isFinite(claims.nbf)||claims.nbf>now)) ||
-        typeof claims.sub!=='string'||!claims.sub||typeof claims.tenant_id!=='string'||!claims.tenant_id) throw Error();
+      const failure=claims.iss!==issuer?'issuer':
+        !(Array.isArray(claims.aud)?claims.aud:[claims.aud]).includes(audience)?'audience':
+        !Number.isFinite(claims.exp)||claims.exp<=now?'expiry':
+        claims.nbf!==undefined&&(!Number.isFinite(claims.nbf)||claims.nbf>now)?'start_time':
+        typeof claims.sub!=='string'||!claims.sub?'subject':
+        typeof claims.tenant_id!=='string'||!claims.tenant_id?'tenant':null;
+      if(failure){
+        if(process.env.NEXTSTORAGE_LOCAL_DIAGNOSTICS==='1') console.warn('NEXTSTORAGE identity check: '+failure);
+        throw Error();
+      }
     }catch{throw new Fault(401,'invalid_token');}
     const source=sources.find(s=>s.clientId===claims.azp&&s.subject===claims.sub&&s.tenant===claims.tenant_id);
     const roles=claims.realm_access?.roles;

@@ -36,8 +36,14 @@ export function server(store,authenticate){
       const url=new URL(req.url,'http://localhost'),path=url.pathname;
       if(req.method==='GET'&&path===prefix+'/health')return send(200,{service:'nextstorage',status:'alive'});
       const user=await authenticate(req);
-      check(!url.search,400,'query_not_supported');
       const personal=user.module==='nextstorage';
+      if(personal&&req.method==='GET'&&path===prefix+'/personal/search'){
+        const scope=url.searchParams.get('scope');
+        check([...url.searchParams.keys()].every(k=>k==='q'||k==='scope')&&url.searchParams.getAll('q').length<=1
+          &&url.searchParams.getAll('scope').length<=1&&(scope===null||scope==='signature'),400,'invalid_query');
+        return send(200,store.personalSearch(user,url.searchParams.get('q')??'',scope==='signature'));
+      }
+      check(!url.search,400,'query_not_supported');
       if(personal&&req.method==='GET'&&path===prefix+'/monitor')return send(200,store.monitor(user));
       if(personal&&req.method==='GET'&&path===prefix+'/personal/files')return send(200,store.personalList(user));
       const personalScope=(version)=>({resource:'personal',revision:'1',purpose:'personal_file',actor:user.actor,version});
@@ -47,7 +53,7 @@ export function server(store,authenticate){
       }
       if(!personal&&req.method==='POST'&&path===prefix+'/intents')return send(201,store.create(user,await json(req)));
       if(!personal&&req.method==='GET'&&path===prefix+'/metrics')return send(200,store.metrics(user));
-      const match=new RegExp('^'+prefix+(personal?'/personal':'')+'/objects/([a-f0-9-]{36})/(content|status|download)$').exec(path);
+      const match=new RegExp('^'+prefix+(personal?'/personal':'')+'/objects/([a-f0-9-]{36})/(content|status|download|trash|restore|link-approval|linked-download)$').exec(path);
       check(match,404,'endpoint_not_found');
       const [,id,action]=match;
       if(personal)check(user.roles.includes('nextstorage.view'),403,'permission_denied');
@@ -61,11 +67,20 @@ export function server(store,authenticate){
           return send(200,await store.upload(user,id,input,await read(req,Math.min(MAX,row.size)),req.headers['content-type']));
         }finally{inFlight--;}
       }
+      if(personal&&req.method==='POST'&&(action==='trash'||action==='restore')){
+        check(user.roles.includes('nextstorage.create'),403,'permission_denied');
+        return send(200,store.changePersonalState(user,id,personalScope((await json(req)).version),action));
+      }
+      if(!personal&&user.module==='nextapproval'&&req.method==='POST'&&action==='link-approval'){
+        const source=await authenticate({headers:{authorization:req.headers['x-nextstorage-user-authorization']}});
+        return send(201,store.linkApproval(user,source,id,await json(req)));
+      }
       if(req.method==='POST'&&action==='status')return send(200,store.status(user,id,personal?personalScope((await json(req)).version):await json(req)));
-      if(req.method==='POST'&&action==='download'){
+      if(req.method==='POST'&&(action==='download'||(!personal&&user.module==='nextapproval'&&action==='linked-download'))){
         check(inFlight<4,429,'busy');inFlight++;
         try{
-          const {bytes,type}=await store.download(user,id,personal?personalScope((await json(req)).version):await json(req));
+          const input=await json(req);
+          const {bytes,type}=action==='linked-download'?await store.downloadLinkedApproval(user,id,input):await store.download(user,id,personal?personalScope(input.version):input);
           if(res.destroyed)return;
           res.writeHead(200,{...common,'Content-Type':type,'Content-Disposition':'attachment','Content-Length':bytes.length,'Content-Security-Policy':"default-src 'none'; sandbox"});
           // Keep the transfer slot held until the queued bytes finish or the peer closes.
@@ -91,7 +106,7 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
     providers.set(tenant.id,new S3({...tenant,accessKey:process.env[tenant.accessKeyEnv],secretKey:process.env[tenant.secretKeyEnv]}));
   }
   for(const source of config.sources){
-    if(!source.subject||!source.clientId||source.module!=='nextvote'||!providers.has(source.tenant))throw Error('Invalid source binding');
+    if(!source.subject||!source.clientId||!['nextvote','nextapproval'].includes(source.module)||!providers.has(source.tenant))throw Error('Invalid source binding');
   }
   if(new Set(config.sources.map(s=>JSON.stringify([s.tenant,s.subject,s.clientId]))).size!==config.sources.length)throw Error('Duplicate source binding');
   const file=process.env.NEXTSTORAGE_DATABASE??'/data/storage.sqlite';

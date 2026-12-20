@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+mode="${1:-run}"
+case "$mode" in run|--check) ;; *) echo 'Kullanım: mac-run [--check]' >&2; exit 64;; esac
+if [[ ! -r "${NEXTSTORAGE_ENV_FILE:-}" || ! -r "${NEXTSTORAGE_CONFIG_PATH:-}" ]]; then
+  echo 'NextStorage: Yerel NextID, özel nesne deposu ve ClamAV ayarları gerekli (NEXTSTORAGE_ENV_FILE, NEXTSTORAGE_CONFIG_PATH). NextVote zorunlu değil.' >&2
+  exit 2
+fi
+endpoint="${DOCKER_HOST:-}"
+if [[ -n "${DOCKER_CONTEXT:-}" || -z "$endpoint" ]]; then endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}')"; fi
+case "$endpoint" in unix:///var/run/docker.sock|unix:///Users/*/.docker/run/docker.sock|unix:///mnt/wsl/*) ;; *) echo 'Yerel Docker seçili değil.' >&2; exit 2;; esac
+compose=(docker compose -p nextstorage-standalone -f compose.yml)
+"${compose[@]}" config --format json | python3 -c '
+import json,sys
+from urllib.parse import urlsplit
+env=json.load(sys.stdin)["services"]["nextstorage-api"]["environment"]
+for key in ("NEXTSTORAGE_ISSUER","NEXTSTORAGE_JWKS_URL"):
+ u=urlsplit(env.get(key) or "")
+ if u.scheme not in ("http","https") or u.hostname not in {"localhost","127.0.0.1","nextlife.localhost","host.docker.internal"} or u.username or u.password:
+  raise SystemExit(f"{key}: yalnız doğrulanabilir yerel adres kabul edilir.")
+clam=env.get("NEXTSTORAGE_CLAMD_HOST","")
+if not clam or not env.get("NEXTSTORAGE_AUDIENCE"):
+ raise SystemExit("Yerel tarama veya hedef kitle ayarı eksik.")
+if ("." in clam and clam not in {"127.0.0.1","host.docker.internal"}) or any(c in clam for c in "/:@"):
+ raise SystemExit("ClamAV yalnız yerel adres veya özel Docker servis adı olabilir.")
+with open(sys.argv[1],encoding="utf-8") as f: cfg=json.load(f)
+if not cfg.get("tenants") or not isinstance(cfg.get("sources"),list) or not (cfg["sources"] or cfg.get("browserClients")):
+ raise SystemExit("İzinli kurum, kaynak veya tarayıcı eşlemesi eksik.")
+# Reject public DNS/HTTPS destinations in a localhost profile. Only loopback or named private Docker peers.
+for tenant in cfg["tenants"]:
+ u=urlsplit(tenant.get("endpoint",""))
+ if u.scheme not in ("http","https") or u.username or u.password or not u.hostname or (u.hostname not in {"127.0.0.1","host.docker.internal"} and "." in u.hostname):
+  raise SystemExit("NextStorage için yalnız yerel nesne deposu kullanılabilir.")
+ for key in ("accessKeyEnv","secretKeyEnv"):
+  if not env.get(tenant.get(key,"")): raise SystemExit("Yerel nesne deposu yapılandırması eksik.")
+' "$NEXTSTORAGE_CONFIG_PATH"
+if [[ "$mode" == --check ]]; then echo 'NextStorage yerel ayarları doğrulandı.'; exit 0; fi
+"${compose[@]}" up -d --build --wait --wait-timeout 100
+curl -fsS --max-time 5 http://127.0.0.1:8099/api/nextstorage/health
+printf '\n'
