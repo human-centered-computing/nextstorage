@@ -5,7 +5,7 @@ import { Fault,requireThat as check } from './fault.mjs';
 export const MAX=10*1024*1024;
 const text=(value,max=160)=>typeof value==='string'&&value.length>0&&value.length<=max&&/^[A-Za-z0-9_.:@-]+$/.test(value);
 const types=['application/pdf','image/png','image/jpeg'];
-const purposes=['reference_material','response_attachment','personal_file'];
+const purposes=['reference_material','response_attachment','personal_file','approval_original','approval_signed'];
 function scope(input){
   check(input&&text(input.resource)&&text(input.revision)&&purposes.includes(input.purpose)&&text(input.actor),400,'invalid_scope');
   return [input.resource,input.revision,input.purpose];
@@ -16,6 +16,7 @@ function detect(bytes){
   if(bytes.length>=4&&bytes.subarray(0,3).equals(Buffer.from([255,216,255]))&&bytes.subarray(-2).equals(Buffer.from([255,217])))return 'image/jpeg';
   return null;
 }
+const foldLabel=value=>value.normalize('NFKD').toLowerCase().replace(/\p{M}/gu,'').replace(/ı/g,'i');
 const publicRef=r=>({objectId:r.id,version:r.version,state:r.state,resource:r.resource,revision:r.revision,purpose:r.purpose,mediaType:r.media_type,size:r.size,sha256:r.checksum,expiresAt:r.expires,...(r.module==='nextstorage'?{name:r.label,createdAt:r.created}:{})});
 export class Store {
   constructor(file,providers,scan,clock=()=>Date.now()){
@@ -27,13 +28,17 @@ export class Store {
       expires INTEGER NOT NULL,state TEXT NOT NULL,key TEXT NOT NULL,created INTEGER NOT NULL,
       UNIQUE(tenant,module,client,request_key));
       CREATE INDEX IF NOT EXISTS scope_idx ON objects(tenant,module,client,resource,revision,purpose);
+      CREATE TABLE IF NOT EXISTS approval_links(tenant TEXT NOT NULL,client TEXT NOT NULL,request_id TEXT NOT NULL,
+      object_id TEXT NOT NULL,version TEXT NOT NULL,PRIMARY KEY(tenant,client,request_id));
       UPDATE objects SET state='failed' WHERE state='uploading';`);
+    this.db.function('fold_label',{deterministic:true},foldLabel);
+    this.db.exec('CREATE INDEX IF NOT EXISTS personal_ready_idx ON objects(tenant,module,client,actor,state,created DESC,id)');
     if(!this.db.prepare('PRAGMA table_info(objects)').all().some(c=>c.name==='label'))this.db.exec("ALTER TABLE objects ADD COLUMN label TEXT NOT NULL DEFAULT ''");
   }
   provider(user){const p=this.providers.get(user.tenant);check(p,503,'storage_unavailable');return p;}
   create(user,input){
     const [resource,revision,purpose]=scope(input);
-    check((user.module==='nextvote'&&purpose!=='personal_file')||(user.module==='nextstorage'&&purpose==='personal_file'&&input.actor===user.actor),403,'module_not_enabled');
+    check((user.module==='nextvote'&&['reference_material','response_attachment'].includes(purpose))||(user.module==='nextapproval'&&['approval_original','approval_signed'].includes(purpose)&&input.mediaType==='application/pdf')||(user.module==='nextstorage'&&purpose==='personal_file'&&input.actor===user.actor),403,'module_not_enabled');
     const label=user.module==='nextstorage'?input.name:'';
     check(typeof label==='string'&&label.length<=160&&!/[\x00-\x1f\x7f/\\]/.test(label)&&(!user.actor||label.trim().length>0),400,'invalid_name');
     check(text(input.requestKey)&&types.includes(input.mediaType)&&Number.isSafeInteger(input.size)&&input.size>0&&input.size<=MAX&&/^[a-f0-9]{64}$/.test(input.sha256??''),400,'invalid_upload_intent');
@@ -53,7 +58,7 @@ export class Store {
   }
   scoped(user,id,input){
     const [resource,revision,purpose]=scope(input);const row=this.get(user,id);
-    check(row.resource===resource&&row.revision===revision&&row.purpose===purpose&&row.version===input.version,404,'object_not_found');
+    check(row.resource===resource&&row.revision===revision&&row.purpose===purpose&&row.version===input.version&&(user.module!=='nextstorage'||row.actor===user.actor),404,'object_not_found');
     // Source backend is trusted to reauthorize this actor against the current resource;
     // response attachments' uploader is required for upload, but authorized readers may differ.
     return row;
@@ -86,18 +91,64 @@ export class Store {
       if(e instanceof Fault)throw e;throw new Fault(503,'storage_unavailable');
     }
   }
+  linkApproval(service,user,id,input){
+    check(service.module==='nextapproval'&&user.module==='nextstorage'&&service.tenant===user.tenant
+      &&user.roles.includes('nextstorage.view')&&user.roles.includes('nextapproval.create'),403,'permission_denied');
+    const [resource]=scope({resource:input.resource,revision:'original',purpose:'approval_original',actor:user.actor});
+    const row=this.scoped(user,id,{resource:'personal',revision:'1',purpose:'personal_file',actor:user.actor,version:input.version});
+    check(row.state==='ready'&&row.media_type==='application/pdf'&&row.size>=5&&row.size<=5_000_000,409,'file_not_eligible');
+    this.db.prepare('INSERT OR IGNORE INTO approval_links VALUES(?,?,?,?,?)').run(service.tenant,service.clientId,resource,id,row.version);
+    const result=this.linkedApproval(service,id,{resource,version:row.version});
+    return {...publicRef(result),state:'ready',resource,revision:'original',purpose:'approval_original',expiresAt:0};
+  }
+  linkedApproval(user,id,input){
+    check(user.module==='nextapproval'&&text(input.resource)&&text(input.version),404,'object_not_found');
+    const row=this.db.prepare(`SELECT o.* FROM approval_links l JOIN objects o ON o.id=l.object_id AND o.version=l.version AND o.tenant=l.tenant
+      WHERE l.tenant=? AND l.client=? AND l.request_id=? AND l.object_id=? AND l.version=?`)
+      .get(user.tenant,user.clientId,input.resource,id,input.version);
+    check(row&&['ready','trashed'].includes(row.state),404,'object_not_found');
+    return row;
+  }
+  async downloadLinkedApproval(user,id,input){
+    return this.readVerified(user,this.linkedApproval(user,id,input));
+  }
   async download(user,id,input){
     const row=this.scoped(user,id,input);check(row.state==='ready',409,'object_not_ready');
+    return this.readVerified(user,row);
+  }
+  async readVerified(user,row){
     try{
       const bytes=await this.provider(user).get(row.key,row.size);
       check(bytes.length===row.size&&sha256(bytes)===row.checksum,503,'storage_integrity_failure');
       return {bytes,type:row.media_type};
     }catch(e){if(e instanceof Fault)throw e;throw new Fault(503,'storage_unavailable');}
   }
+  changePersonalState(user,id,input,action){
+    check(user.module==='nextstorage'&&user.roles.includes('nextstorage.view')&&user.roles.includes('nextstorage.create'),403,'permission_denied');
+    const row=this.scoped(user,id,input);
+    check(row.actor===user.actor&&row.purpose==='personal_file',404,'object_not_found');
+    const [from,to]=action==='trash'?['ready','trashed']:['trashed','ready'];
+    check(action==='trash'||action==='restore',400,'invalid_action');
+    if(row.state===to)return publicRef(row);
+    check(row.state===from,409,'object_not_ready');
+    const updated=this.db.prepare('UPDATE objects SET state=? WHERE id=? AND state=?').run(to,id,from);
+    check(updated.changes===1,409,'object_not_ready');
+    return publicRef(this.get(user,id));
+  }
+  personalSearch(user,query,signatureOnly=false,offset=0){
+    check(user.module==='nextstorage'&&user.roles.includes('nextstorage.view'),403,'permission_denied');
+    check(typeof query==='string'&&query.length<=150&&Number.isInteger(offset)&&offset>=0&&offset<=1_000_000,400,'invalid_query');
+    const rows=this.db.prepare(`SELECT * FROM objects WHERE tenant=? AND module=? AND client=? AND actor=? AND state='ready'
+      AND (?=0 OR (media_type='application/pdf' AND size BETWEEN 5 AND 5000000))
+      AND (?='' OR instr(fold_label(label),?)>0) ORDER BY created DESC,id LIMIT 51 OFFSET ?`)
+      .all(user.tenant,user.module,user.clientId,user.actor,signatureOnly?1:0,foldLabel(query.trim()),foldLabel(query.trim()),offset);
+    return {items:rows.slice(0,50).map(publicRef),truncated:rows.length>50,...(rows.length>50?{nextOffset:offset+50}:{})};
+  }
   personalList(user){
     check(user.module==='nextstorage'&&user.roles.includes('nextstorage.view'),403,'permission_denied');
-    const rows=this.db.prepare('SELECT * FROM objects WHERE tenant=? AND module=? AND client=? AND actor=? ORDER BY created DESC,id LIMIT 101').all(user.tenant,user.module,user.clientId,user.actor);
-    return {items:rows.slice(0,100).map(publicRef),truncated:rows.length>100};
+    const read=(inTrash)=>this.db.prepare(`SELECT * FROM objects WHERE tenant=? AND module=? AND client=? AND actor=? AND state ${inTrash?'=':'!='} 'trashed' ORDER BY created DESC,id LIMIT 101`).all(user.tenant,user.module,user.clientId,user.actor);
+    const rows=read(false),trash=read(true);
+    return {items:rows.slice(0,100).map(publicRef),trash:trash.slice(0,100).map(publicRef),truncated:rows.length>100,trashTruncated:trash.length>100};
   }
   monitor(user){
     check(user.module==='nextstorage'&&user.roles.includes('nextmonitor.view'),403,'permission_denied');

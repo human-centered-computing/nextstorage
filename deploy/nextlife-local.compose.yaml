@@ -1,0 +1,45 @@
+services:
+  seaweedfs:
+    image: docker.io/chrislusf/seaweedfs@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d
+    command: ["mini","-dir=/data","-s3.config=/run/storage/iam.json","-s3.iam=false","-admin.allowInsecureBind=false","-webdav.allowInsecureBind=false"]
+    volumes:
+      - objects:/data
+      - ${NEXTSTORAGE_LOCAL_RUNTIME:?}/iam.json:/run/storage/iam.json:ro
+    networks: [private]
+    restart: unless-stopped
+  scanner:
+    image: clamav/clamav@sha256:cc5dfc094ba3afcec914ce00a860e9263d24ac6625131fc69c943cdd2bae5f56
+    volumes: [signatures:/var/lib/clamav]
+    networks: [private,updates]
+    restart: unless-stopped
+  storage:
+    image: hcc/nextstorage:nextlife-local
+    build: ..
+    env_file: ["${NEXTSTORAGE_LOCAL_RUNTIME:?}/storage.env"]
+    volumes:
+      - metadata:/data
+      - ${NEXTSTORAGE_LOCAL_RUNTIME:?}/storage.json:/config/storage.json:ro
+    networks:
+      private: {}
+      ingress:
+        aliases: [hcc-nextstorage-api]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD","node","-e","fetch('http://127.0.0.1:8099/api/nextstorage/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+networks:
+  private:
+    internal: true
+  updates: {}
+  ingress:
+    external: true
+    name: ${HCC_INGRESS_NETWORK:?Set local NextLife ingress network}
+volumes:
+  objects: {}
+  signatures: {}
+  metadata: {}

@@ -157,3 +157,161 @@ test('personal HTTP derives scope server-side and enforces read/create roles',as
   const download=await fetch(base+'/objects/'+ref.objectId+'/download',{method:'POST',headers,body:JSON.stringify({version:ref.version,actor:'evil'})});
   assert.equal(download.status,200);assert.deepEqual(Buffer.from(await download.arrayBuffer()),bytes);
 });
+
+test('NextStorage can run in browser-only mode with no producer modules', async () => {
+  const config={issuer:'https://issuer.test',audience:'nextstorage',jwksUrl:'https://issuer.test/jwks',sources:[],browserClients:['nextlife-web'],tenants:['tenant-a']};
+  const {publicKey,privateKey}=generateKeyPairSync('rsa',{modulusLength:2048});
+  const auth=authenticator({...config,fetcher:async()=>new Response(JSON.stringify({keys:[{...publicKey.export({format:'jwk'}),kid:'local'}]}))});
+  const invoke=(extra={})=>{
+    const h=Buffer.from(JSON.stringify({alg:'RS256',kid:'local'})).toString('base64url');
+    const p=Buffer.from(JSON.stringify({iss:config.issuer,aud:'nextstorage',azp:'nextlife-web',sub:'local-user',tenant_id:'tenant-a',exp:Date.now()/1000+60,realm_access:{roles:['nextstorage.view']},...extra})).toString('base64url');
+    const sig=sign('RSA-SHA256',Buffer.from(h+'.'+p),privateKey).toString('base64url');
+    return auth({headers:{authorization:'Bearer '+h+'.'+p+'.'+sig}});
+  };
+  assert.equal((await invoke()).actor,'local-user');
+  await assert.rejects(invoke({azp:'nextvote'}),{status:403});
+  await assert.rejects(invoke({tenant_id:'another'}),{status:403});
+  await assert.rejects(invoke({realm_access:{roles:['nextstorage.produce','nextstorage.view']}}),{status:403});
+  assert.throws(()=>authenticator({...config,browserClients:[]}),/Missing identity configuration/);
+});
+test('NextApprove stores immutable PDFs without access from a vote or another tenant',async t=>{
+  const s=setup(t), app={tenant:'tenant-a',module:'nextapproval',clientId:'nextapproval-local'};
+  const original={...input,resource:'request-1',revision:'original',purpose:'approval_original'};
+  const ref=s.store.create(app,original),scope={...original,version:ref.version};
+  assert.equal((await s.store.upload(app,ref.objectId,scope,bytes,original.mediaType)).state,'ready');
+  assert.deepEqual((await s.store.download(app,ref.objectId,scope)).bytes,bytes);
+  assert.throws(()=>s.store.status(user,ref.objectId,scope),{status:404});
+  assert.throws(()=>s.store.status({...app,tenant:'tenant-b'},ref.objectId,scope),{status:404});
+  assert.throws(()=>s.store.create(user,original),{status:403});
+  assert.throws(()=>s.store.create(app,{...original,purpose:'personal_file'}),{status:403});
+});
+test('personal HTTP preview source and reversible trash enforce state, exact version, tenant and owner',async t=>{
+  const s=setup(t);
+  const alice={tenant:'tenant-a',module:'nextstorage',clientId:'personal:alice',actor:'alice',roles:['nextstorage.view','nextstorage.create']};
+  const activeStore=new Proxy({}, {get(_target,key){return s.store[key].bind(s.store);}});
+  const app=server(activeStore,async req=>{
+    switch(req.headers.authorization){
+      case 'Bearer read-only':return {...alice,roles:['nextstorage.view']};
+      case 'Bearer other-tenant':return {...alice,tenant:'tenant-b'};
+      case 'Bearer bob':return {...alice,clientId:'personal:bob',actor:'bob'};
+      case 'Bearer producer':return user;
+      default:return alice;
+    }
+  });
+  await new Promise((r,reject)=>app.listen(0,'127.0.0.1',r).once('error',reject));
+  t.after(()=>new Promise(r=>app.close(r)));
+  const base='http://127.0.0.1:'+app.address().port+'/api/nextstorage/personal';
+  const send=(url,method='GET',body,actor='alice',headers={})=>fetch(base+url,{method,body,headers:{authorization:'Bearer '+actor,'content-type':'application/json',...headers}});
+  const ref=await (await send('/intents','POST',JSON.stringify({...input,name:'fixture.pdf'}))).json();
+  const route='/objects/'+ref.objectId;
+  const post=(action,actor,version=ref.version)=>send(route+'/'+action,'POST',JSON.stringify({version}),actor);
+  assert.equal((await post('trash')).status,409);
+  assert.equal((await send(route+'/content','PUT',bytes,'alice',{'content-type':input.mediaType,'x-nextstorage-version':ref.version})).status,200);
+  const preview=await post('download');
+  assert.equal(preview.headers.get('content-type'),'application/pdf');
+  assert.deepEqual(Buffer.from(await preview.arrayBuffer()),bytes);
+  assert.equal((await post('trash','read-only')).status,403);
+  assert.equal((await post('trash','bob')).status,404);
+  assert.equal((await post('trash','other-tenant')).status,404);
+  assert.equal((await post('trash','producer')).status,404);
+  assert.equal((await post('trash','alice','wrong-version')).status,404);
+  assert.equal((await (await post('trash')).json()).state,'trashed');
+  assert.equal((await (await post('trash')).json()).state,'trashed');
+  assert.equal((await post('download')).status,409);
+  let list=await (await send('/files')).json();
+  assert.equal(list.items.length,0);
+  assert.equal(list.trash[0].objectId,ref.objectId);
+  assert.deepEqual((await (await send('/files','GET',undefined,'bob')).json()).trash,[]);
+  assert.equal(s.map.size,1);
+  s.restart();
+  assert.equal((await post('restore','bob')).status,404);
+  assert.equal((await (await post('restore')).json()).state,'ready');
+  list=await (await send('/files')).json();
+  assert.equal(list.items[0].objectId,ref.objectId);
+  assert.equal(list.trash.length,0);
+  assert.deepEqual(Buffer.from(await (await post('download')).arrayBuffer()),bytes);
+});
+test('approval links an owned, scanned PDF by exact version without writing a second object',async t=>{
+  const s=setup(t),svc={...user,module:'nextapproval',clientId:'approval-a'};
+  const owner={...user,module:'nextstorage',actor:'my-account',clientId:'browser',roles:['nextstorage.view','nextstorage.create','nextapproval.create']};
+  const create={...input,resource:'personal',revision:'1',purpose:'personal_file',actor:owner.actor,name:'doc.pdf'};
+  const file=s.store.create(owner,create),scope={...create,version:file.version},link={resource:'request-a',version:file.version};
+  assert.throws(()=>s.store.linkApproval(svc,owner,file.objectId,link),{status:409});
+  await s.store.upload(owner,file.objectId,scope,bytes,input.mediaType);
+  assert.throws(()=>s.store.linkApproval(svc,{...owner,actor:'someone-else'},file.objectId,link),{status:404});
+  assert.throws(()=>s.store.linkApproval(svc,{...owner,tenant:'tenant-b'},file.objectId,link),{status:403});
+  assert.throws(()=>s.store.linkApproval(user,owner,file.objectId,link),{status:403});
+  assert.throws(()=>s.store.linkApproval(svc,owner,file.objectId,{...link,version:'wrong'}),{status:404});
+  const ref=s.store.linkApproval(svc,owner,file.objectId,link);
+  assert.equal(ref.objectId,file.objectId);assert.equal(ref.version,file.version);assert.equal(s.map.size,1);
+  s.restart();
+  assert.deepEqual((await s.store.downloadLinkedApproval(svc,file.objectId,link)).bytes,bytes);
+  await assert.rejects(s.store.downloadLinkedApproval({...svc,clientId:'other'},file.objectId,link),{status:404});
+  await assert.rejects(s.store.downloadLinkedApproval(svc,file.objectId,{...link,resource:'request-b'}),{status:404});
+  s.store.changePersonalState(owner,file.objectId,scope,'trash');
+  assert.throws(()=>s.store.linkApproval(svc,owner,file.objectId,{...link,resource:'request-b'}),{status:409});
+  assert.deepEqual((await s.store.downloadLinkedApproval(svc,file.objectId,link)).bytes,bytes);
+});
+test('private approval link requires both the producer and the signed owner',async t=>{
+  const s=setup(t),svc={...user,module:'nextapproval',clientId:'approval-a'};
+  const owner={...user,module:'nextstorage',actor:'my-account',clientId:'browser',roles:['nextstorage.view','nextstorage.create','nextapproval.create']};
+  const app=server(s.store,async ({headers})=>{
+    if(headers.authorization==='Bearer producer')return svc;
+    if(headers.authorization==='Bearer owner')return owner;
+    if(headers.authorization==='Bearer another')return {...owner,actor:'another',clientId:'another'};
+    const {Fault}=await import('../service/fault.mjs');throw new Fault(401,'authentication_required');
+  });
+  await new Promise((r,reject)=>app.listen(0,'127.0.0.1',r).once('error',reject));
+  t.after(()=>new Promise(r=>app.close(r)));
+  const create={...input,resource:'personal',revision:'1',purpose:'personal_file',actor:owner.actor,name:'doc.pdf'};
+  const ref=s.store.create(owner,create),body={resource:'request-a',version:ref.version};
+  await s.store.upload(owner,ref.objectId,{...create,version:ref.version},bytes,input.mediaType);
+  const send=(action,identity='producer',delegation='')=>fetch('http://127.0.0.1:'+app.address().port+'/api/nextstorage/objects/'+ref.objectId+'/'+action,{
+    method:'POST',headers:{authorization:'Bearer '+identity,'x-nextstorage-user-authorization':delegation,'content-type':'application/json'},body:JSON.stringify(body)});
+  assert.equal((await send('link-approval','owner','Bearer owner')).status,404);
+  assert.equal((await send('link-approval')).status,401);
+  assert.equal((await send('link-approval','producer','Bearer another')).status,404);
+  assert.equal((await send('linked-download')).status,404);
+  assert.equal((await send('link-approval','producer','Bearer owner')).status,201);
+  assert.deepEqual(Buffer.from(await (await send('linked-download')).arrayBuffer()),bytes);
+  assert.equal(s.map.size,1);
+});
+test('personal document search folds Turkish letters and returns only ready files of the current owner',async t=>{
+  const s=setup(t),owner={...user,module:'nextstorage',actor:'alice',clientId:'personal:alice',roles:['nextstorage.view']};
+  const make=(u,name,key)=>s.store.create(u,{...input,resource:'personal',revision:'1',purpose:'personal_file',actor:u.actor,name,requestKey:key});
+  const ready=make(owner,'İş Sözleşmesi.pdf','a'),pending=make(owner,'İş Sözleşmesi taslak.pdf','b');
+  const other={...owner,actor:'bob',clientId:'personal:bob'};
+  const privateRef=make(other,'İş Sözleşmesi gizli.pdf','c');
+  const scope=(u,ref)=>({resource:'personal',revision:'1',purpose:'personal_file',actor:u.actor,version:ref.version});
+  await s.store.upload(owner,ready.objectId,scope(owner,ready),bytes,input.mediaType);
+  await s.store.upload(other,privateRef.objectId,scope(other,privateRef),bytes,input.mediaType);
+  assert.deepEqual(s.store.personalSearch(owner,'IS sozles').items.map(x=>x.objectId),[ready.objectId]);
+  assert.deepEqual(s.store.personalSearch(owner,'taslak').items,[]);
+  assert.deepEqual(s.store.personalSearch(owner,'gizli').items,[]);
+  assert.deepEqual(s.store.personalSearch(owner,'%').items,[]);
+  assert.throws(()=>s.store.personalSearch(user,'is'),{status:403});
+  assert.throws(()=>s.store.personalSearch(owner,'x'.repeat(151)),{status:400});
+});
+test('signature search filters before limiting results, while general search still includes images',async t=>{
+  const s=setup(t),owner={...user,module:'nextstorage',actor:'alice',clientId:'personal:alice',roles:['nextstorage.view']};
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+pOlEAAAAASUVORK5CYII=','base64');
+  const create=async (name,value,type,requestKey)=>{
+    const scope={resource:'personal',revision:'1',purpose:'personal_file',actor:owner.actor,name,mediaType:type,requestKey,size:value.length,sha256:sha256(value)};
+    const ref=s.store.create(owner,scope);
+    await s.store.upload(owner,ref.objectId,{...scope,version:ref.version},value,type);
+    return ref.objectId;
+  };
+  const target=await create('İş planı.pdf',bytes,'application/pdf','pdf');
+  for(let i=0;i<51;i++){s.advance(1);await create('İş planı-'+i+'.png',png,'image/png','img-'+i);}
+  const general=s.store.personalSearch(owner,'is plani');
+  assert.equal(general.items.length,50);assert.equal(general.truncated,true);
+  assert.ok(general.items.every(x=>x.mediaType==='image/png'));
+  const rest=s.store.personalSearch(owner,'is plani',false,general.nextOffset);
+  const allIds=[...general.items,...rest.items].map(x=>x.objectId);
+  assert.equal(new Set(allIds).size,52);assert.ok(allIds.includes(target));
+  assert.equal(rest.truncated,false);assert.equal(rest.nextOffset,undefined);
+  assert.throws(()=>s.store.personalSearch(owner,'',false,-1),{status:400});
+  assert.deepEqual(s.store.personalSearch({...owner,tenant:'elsewhere'},'',false,50).items,[]);
+  const signing=s.store.personalSearch(owner,'is plani',true);
+  assert.deepEqual(signing.items.map(x=>x.objectId),[target]);assert.equal(signing.truncated,false);
+});
