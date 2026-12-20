@@ -306,6 +306,12 @@ test('signature search filters before limiting results, while general search sti
   const general=s.store.personalSearch(owner,'is plani');
   assert.equal(general.items.length,50);assert.equal(general.truncated,true);
   assert.ok(general.items.every(x=>x.mediaType==='image/png'));
+  const rest=s.store.personalSearch(owner,'is plani',false,general.nextOffset);
+  const allIds=[...general.items,...rest.items].map(x=>x.objectId);
+  assert.equal(new Set(allIds).size,52);assert.ok(allIds.includes(target));
+  assert.equal(rest.truncated,false);assert.equal(rest.nextOffset,undefined);
+  assert.throws(()=>s.store.personalSearch(owner,'',false,-1),{status:400});
+  assert.deepEqual(s.store.personalSearch({...owner,tenant:'elsewhere'},'',false,50).items,[]);
   const signing=s.store.personalSearch(owner,'is plani',true);
   assert.deepEqual(signing.items.map(x=>x.objectId),[target]);assert.equal(signing.truncated,false);
 });

@@ -38,10 +38,11 @@ export function server(store,authenticate){
       const user=await authenticate(req);
       const personal=user.module==='nextstorage';
       if(personal&&req.method==='GET'&&path===prefix+'/personal/search'){
-        const scope=url.searchParams.get('scope');
-        check([...url.searchParams.keys()].every(k=>k==='q'||k==='scope')&&url.searchParams.getAll('q').length<=1
-          &&url.searchParams.getAll('scope').length<=1&&(scope===null||scope==='signature'),400,'invalid_query');
-        return send(200,store.personalSearch(user,url.searchParams.get('q')??'',scope==='signature'));
+        const scope=url.searchParams.get('scope'),offset=url.searchParams.get('offset')??'0';
+        check([...url.searchParams.keys()].every(k=>k==='q'||k==='scope'||k==='offset')&&url.searchParams.getAll('q').length<=1
+          &&url.searchParams.getAll('scope').length<=1&&url.searchParams.getAll('offset').length<=1
+          &&/^(0|[1-9]\d{0,6})$/.test(offset)&&(scope===null||scope==='signature'),400,'invalid_query');
+        return send(200,store.personalSearch(user,url.searchParams.get('q')??'',scope==='signature',Number(offset)));
       }
       check(!url.search,400,'query_not_supported');
       if(personal&&req.method==='GET'&&path===prefix+'/monitor')return send(200,store.monitor(user));

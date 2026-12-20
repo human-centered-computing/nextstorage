@@ -135,14 +135,14 @@ export class Store {
     check(updated.changes===1,409,'object_not_ready');
     return publicRef(this.get(user,id));
   }
-  personalSearch(user,query,signatureOnly=false){
+  personalSearch(user,query,signatureOnly=false,offset=0){
     check(user.module==='nextstorage'&&user.roles.includes('nextstorage.view'),403,'permission_denied');
-    check(typeof query==='string'&&query.length<=150,400,'invalid_query');
+    check(typeof query==='string'&&query.length<=150&&Number.isInteger(offset)&&offset>=0&&offset<=1_000_000,400,'invalid_query');
     const rows=this.db.prepare(`SELECT * FROM objects WHERE tenant=? AND module=? AND client=? AND actor=? AND state='ready'
       AND (?=0 OR (media_type='application/pdf' AND size BETWEEN 5 AND 5000000))
-      AND (?='' OR instr(fold_label(label),?)>0) ORDER BY created DESC,id LIMIT 51`)
-      .all(user.tenant,user.module,user.clientId,user.actor,signatureOnly?1:0,foldLabel(query.trim()),foldLabel(query.trim()));
-    return {items:rows.slice(0,50).map(publicRef),truncated:rows.length>50};
+      AND (?='' OR instr(fold_label(label),?)>0) ORDER BY created DESC,id LIMIT 51 OFFSET ?`)
+      .all(user.tenant,user.module,user.clientId,user.actor,signatureOnly?1:0,foldLabel(query.trim()),foldLabel(query.trim()),offset);
+    return {items:rows.slice(0,50).map(publicRef),truncated:rows.length>50,...(rows.length>50?{nextOffset:offset+50}:{})};
   }
   personalList(user){
     check(user.module==='nextstorage'&&user.roles.includes('nextstorage.view'),403,'permission_denied');
